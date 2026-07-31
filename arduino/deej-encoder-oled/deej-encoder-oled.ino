@@ -248,9 +248,9 @@ void runSaverAnimation() {
 }
 
 // ── Encoder State ─────────────────────────────────────────────────
-volatile int  encoderPos     = 0;
-volatile unsigned long lastEncTime = 0;
-int           lastEncoderPos = 0;
+volatile int    encoderPos     = 0;
+volatile uint8_t encLastState  = 0;
+int             lastEncoderPos = 0;
 bool          buttonPressed  = false;
 unsigned long lastButtonTime = 0;
 unsigned long buttonDownStart = 0;
@@ -768,26 +768,39 @@ void drawDisplay() {
 //  Encoder & Button
 // ═══════════════════════════════════════════════════════════════════
 
-// encoder interrupt: counts clicks in hardware so no clicks are lost while the
-// loop is busy (OLED redraws take ~20ms, and web/websocket handling can stall
-// the loop much longer). polling in loop() would miss edges during those stalls
-ICACHE_RAM_ATTR void encoderISR() {
-  unsigned long now = millis();
-  if (now - lastEncTime < 5) return;
-  lastEncTime = now;
+// encoder interrupts: a quadrature decoder that counts complete detent cycles,
+// so no clicks are lost while the loop is busy (OLED redraws, web handling) and
+// no clicks are invented by switch bounce. bounce retraces transitions, which
+// cancel out in the lookup table below, so no time-based debounce is needed
+// non-const so it lives in RAM: the ISR must not read flash (a flash read during
+// a SPIFFS write would crash the ESP8266)
+static int8_t encTransitionTable[16] = {
+   0, -1, 1, 0,
+   1,  0, 0, -1,
+  -1,  0, 0,  1,
+   0,  1, -1, 0
+};
 
-  // ENCODER_B = D6 = GPIO12 - read the GPIO register directly (ISR-safe)
-  if (GPIO_REG_READ(GPIO_IN_ADDRESS) & (1 << 12)) {
-    encoderPos++;
-  } else {
-    encoderPos--;
-  }
+ICACHE_RAM_ATTR void encoderISR() {
+  // state bits: A (ENCODER_A = D5 = GPIO14) is the MSB, B (ENCODER_B = D6 = GPIO12) the LSB
+  uint8_t a = (GPIO_REG_READ(GPIO_IN_ADDRESS) >> 14) & 1;
+  uint8_t b = (GPIO_REG_READ(GPIO_IN_ADDRESS) >> 12) & 1;
+  uint8_t state = (a << 1) | b;
+
+  // +1/-1 per valid quadrature step, 0 for invalid (glitch) transitions.
+  // a full detent click is four steps, so the loop divides by 4
+  encoderPos += encTransitionTable[(encLastState << 2) | state];
+  encLastState = state;
 }
 
 void readEncoder() {
-  if (encoderPos != lastEncoderPos) {
-    int delta = encoderPos - lastEncoderPos;
-    lastEncoderPos = encoderPos;
+  // encoderPos counts quadrature transitions; a full detent click is four of them.
+  // divide the accumulated difference by 4 and keep the raw position, so partial
+  // cycles carry over instead of being lost or double-counted
+  int delta = (encoderPos - lastEncoderPos) / 4;
+
+  if (delta != 0) {
+    lastEncoderPos += delta * 4;
 
     lastActivity = millis();
     if (mode == SCREENSAVER) { mode = savedMode; u8g2.setContrast(255); displayDirty = true; return; }
@@ -799,7 +812,7 @@ void readEncoder() {
     }
 
     if (mode == NAVIGATE) {
-      selectedIndex += (delta > 0 ? 1 : -1);
+      selectedIndex += delta;
       if (selectedIndex < 0) selectedIndex = channelCount - 1;
       if (selectedIndex >= channelCount) selectedIndex = 0;
 
@@ -931,8 +944,12 @@ void setup() {
   pinMode(ENCODER_B, INPUT_PULLUP);
   pinMode(ENCODER_PUSH, INPUT_PULLUP);
 
-  // count encoder clicks from an interrupt - never loses a click to redraws
-  attachInterrupt(digitalPinToInterrupt(ENCODER_A), encoderISR, FALLING);
+  // quadrature decode from interrupts on both channels - every state change is
+  // seen, so bounce cancels out and no click is ever lost to a redraw
+  encLastState = ((GPIO_REG_READ(GPIO_IN_ADDRESS) >> 14) & 1) << 1
+               | ((GPIO_REG_READ(GPIO_IN_ADDRESS) >> 12) & 1);
+  attachInterrupt(digitalPinToInterrupt(ENCODER_A), encoderISR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENCODER_B), encoderISR, CHANGE);
 
   // init SPIFFS and load channels
   if (!SPIFFS.begin()) {
