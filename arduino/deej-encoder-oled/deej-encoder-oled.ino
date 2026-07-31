@@ -52,6 +52,11 @@ Channel channels[MAX_CHANNELS];
 int    channelCount = 6;
 int    volumes[MAX_CHANNELS];
 
+// volume persistence: saves are throttled to avoid flash wear
+bool volumesDirty = false;
+unsigned long lastVolumeSave = 0;
+const unsigned long VOLUME_SAVE_INTERVAL = 5000;
+
 // ── Default Channels ──────────────────────────────────────────────
 const Channel DEFAULT_CHANNELS[] = {
   {"Master",   0},
@@ -287,6 +292,9 @@ unsigned long lastSerialSend = 0;
 // ═══════════════════════════════════════════════════════════════════
 
 void loadChannels() {
+  // default everything to 20% - stored volumes below (if any) override this
+  for (int i = 0; i < MAX_CHANNELS; i++) volumes[i] = 20;
+
   File f = SPIFFS.open("/channels.txt", "r");
   if (!f) {
     for (int i = 0; i < DEFAULT_COUNT; i++) {
@@ -306,7 +314,16 @@ void loadChannels() {
     if (sep > 0 && sep < MAX_NAME_LEN) {
       strncpy(channels[channelCount].name, line.substring(0, sep).c_str(), MAX_NAME_LEN);
       channels[channelCount].name[MAX_NAME_LEN] = 0;
-      channels[channelCount].icon = line.substring(sep + 1).toInt();
+
+      // optional third field: last volume (legacy two-field lines default to 20)
+      String rest = line.substring(sep + 1);
+      int sep2 = rest.indexOf('|');
+      if (sep2 >= 0) {
+        channels[channelCount].icon = rest.substring(0, sep2).toInt();
+        volumes[channelCount] = constrain(rest.substring(sep2 + 1).toInt(), 0, 100);
+      } else {
+        channels[channelCount].icon = rest.toInt();
+      }
       channelCount++;
     }
   }
@@ -326,9 +343,14 @@ void saveChannels() {
   for (int i = 0; i < channelCount; i++) {
     f.print(channels[i].name);
     f.print("|");
-    f.println(channels[i].icon);
+    f.print(channels[i].icon);
+    f.print("|");
+    f.println(volumes[i]);
   }
   f.close();
+
+  volumesDirty = false;
+  lastVolumeSave = millis();
   yield();
 }
 
@@ -574,6 +596,7 @@ void handleSetVolume() {
   if (idx < 0 || idx >= channelCount) { server.send(400); return; }
 
   volumes[idx] = constrain(vol, 0, 100);
+  volumesDirty = true;
   displayDirty = true;
 
   server.send(200, "application/json", "{\"ok\":true}");
@@ -931,7 +954,10 @@ void readEncoder() {
       int newVol = volumes[selectedIndex] + (delta > 0 ? step : -step);
       if (newVol < 0) newVol = 0;
       if (newVol > 100) newVol = 100;
-      volumes[selectedIndex] = newVol;
+      if (newVol != volumes[selectedIndex]) {
+        volumes[selectedIndex] = newVol;
+        volumesDirty = true;
+      }
         }
 
     displayDirty = true;
@@ -1077,7 +1103,6 @@ void setup() {
   loadChannels();
   loadSettings();
   yield();
-  for (int i = 0; i < channelCount; i++) volumes[i] = 20;
 
   // WiFi and web server
   WiFi.persistent(false);
@@ -1177,6 +1202,11 @@ void loop() {
     }
     if (deejDiscoveryDone) webSocket.loop();
     MDNS.update();
+  }
+
+  // persist volumes periodically so the ESP restores the last state on boot
+  if (volumesDirty && millis() - lastVolumeSave >= VOLUME_SAVE_INTERVAL) {
+    saveChannels();
   }
 
   server.handleClient();
