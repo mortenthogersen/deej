@@ -35,9 +35,11 @@ type sliderLineParser struct {
 	sliderMoveConsumers []chan SliderMoveEvent
 }
 
-// expectedLinePattern matches a pipe-delimited line of 1-4 digit values ("0".."1023"),
-// optionally followed by CRLF, LF, or nothing (websocket messages are length-delimited)
-var expectedLinePattern = regexp.MustCompile(`^\d{1,4}(\|\d{1,4})*(\r?\n?)?$`)
+// expectedLinePattern matches a pipe-delimited line of 1-4 digit values, optionally
+// prefixed with "p" to mark them as exact percentages (0..100) rather than raw
+// 0..1023 analog values. the line may end with CRLF, LF, or nothing (websocket
+// messages are length-delimited)
+var expectedLinePattern = regexp.MustCompile(`^p?\d{1,4}(\|\d{1,4})*(\r?\n?)?$`)
 
 func newSliderLineParser(logger *zap.SugaredLogger, config *CanonicalConfig, verbose bool) *sliderLineParser {
 	return &sliderLineParser{
@@ -66,10 +68,17 @@ func (p *sliderLineParser) handleLine(line string) {
 		return
 	}
 
+	// a leading "p" marks the values as exact percentages (0..100) rather than
+	// raw analog values (0..1023) - e.g. stepped rotary encoders with no ADC noise
+	percentMode := strings.HasPrefix(line, "p")
+	if percentMode {
+		line = line[1:]
+	}
+
 	// trim the suffix
 	line = strings.TrimRight(line, "\r\n")
 
-	// split on pipe (|), this gives a slice of numerical strings between "0" and "1023"
+	// split on pipe (|), this gives a slice of numerical strings
 	splitLine := strings.Split(line, "|")
 	numSliders := len(splitLine)
 
@@ -89,29 +98,44 @@ func (p *sliderLineParser) handleLine(line string) {
 	moveEvents := []SliderMoveEvent{}
 	for sliderIdx, stringValue := range splitLine {
 
-		// convert string values to integers ("1023" -> 1023)
+		// convert string values to integers
 		number, _ := strconv.Atoi(stringValue)
 
 		// turns out the first line could come out dirty sometimes (i.e. "4558|925|41|643|220")
 		// so let's check the first number for correctness just in case
-		if sliderIdx == 0 && number > 1023 {
+		if (!percentMode && sliderIdx == 0 && number > 1023) || (percentMode && number > 100) {
 			p.logger.Debugw("Got malformed line, ignoring", "line", line)
 			return
 		}
 
-		// map the value from raw to a "dirty" float between 0 and 1 (e.g. 0.15451...)
-		dirtyFloat := float32(number) / 1023.0
+		// map the value to a float between 0 and 1 - either an exact percentage
+		// (e.g. 4 -> 0.04) or a raw analog value (e.g. 512/1023 -> 0.50048...)
+		var normalizedScalar float32
+		if percentMode {
+			// integer percentages are already 2-decimal-exact; the floor-based
+			// NormalizeScalar would corrupt them (float32 4/100 = 0.0399.. floors to 0.03)
+			normalizedScalar = float32(number) / 100.0
+		} else {
+			dirtyFloat := float32(number) / 1023.0
 
-		// normalize it to an actual volume scalar between 0.0 and 1.0 with 2 points of precision
-		normalizedScalar := util.NormalizeScalar(dirtyFloat)
+			// normalize it to an actual volume scalar between 0.0 and 1.0 with 2 points of precision
+			normalizedScalar = util.NormalizeScalar(dirtyFloat)
+		}
 
 		// if sliders are inverted, take the complement of 1.0
 		if p.config.InvertSliders {
 			normalizedScalar = 1 - normalizedScalar
 		}
 
-		// check if it changes the desired state (could just be a jumpy raw slider value)
-		if util.SignificantlyDifferent(p.currentSliderPercentValues[sliderIdx], normalizedScalar, p.config.NoiseReductionLevel) {
+		// check if it changes the desired state. exact percentage values are discrete and
+		// noise-free, so compare them exactly - applying the noise reduction threshold here
+		// would swallow small (e.g. 2%) steps. raw analog values still get noise reduction
+		significantlyDifferent := util.SignificantlyDifferent(p.currentSliderPercentValues[sliderIdx], normalizedScalar, p.config.NoiseReductionLevel)
+		if percentMode {
+			significantlyDifferent = p.currentSliderPercentValues[sliderIdx] != normalizedScalar
+		}
+
+		if significantlyDifferent {
 
 			// if it does, update the saved value and create a move event
 			p.currentSliderPercentValues[sliderIdx] = normalizedScalar

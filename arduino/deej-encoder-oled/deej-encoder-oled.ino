@@ -895,11 +895,12 @@ void webSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
 // ═══════════════════════════════════════════════════════════════════
 
 void sendSliderValues() {
-  String line;
+  // "p"-prefixed pipe-delimited exact percentages (0-100) - a stepped rotary
+  // encoder has no analog noise, so sending raw 0-1023 values would lose
+  // precision in deej's conversion (e.g. 4% -> 40/1023 -> 3%)
+  String line = "p";
   for (int i = 0; i < channelCount; i++) {
-    // scale 0-100 to 0-1023
-    int val = (volumes[i] * 1023) / 100;
-    line += val;
+    line += volumes[i];
     if (i < channelCount - 1) {
       line += "|";
     }

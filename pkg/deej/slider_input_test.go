@@ -128,3 +128,86 @@ func TestSliderLineParserDedupesIdenticalLines(t *testing.T) {
 	default:
 	}
 }
+
+func TestSliderLineParserPercentLine(t *testing.T) {
+	parser := newTestSliderLineParser(t)
+	ch := parser.subscribe()
+
+	go parser.handleLine("p50|50|50|50|50|50")
+
+	events := collectEvents(t, ch, 6)
+	for idx, event := range events {
+		if event.SliderID != idx {
+			t.Errorf("expected SliderID %d, got %d", idx, event.SliderID)
+		}
+		if event.PercentValue != 0.50 {
+			t.Errorf("expected PercentValue 0.50 for slider %d, got %f", idx, event.PercentValue)
+		}
+	}
+}
+
+// exact percentage values must reach Windows unrounded - this is the case that
+// the old 0-1023 encoding got wrong (4% -> 40/1023 = 0.039 -> floored to 3%)
+func TestSliderLineParserPercentExactValues(t *testing.T) {
+	parser := newTestSliderLineParser(t)
+	ch := parser.subscribe()
+
+	go parser.handleLine("p4|2\r\n")
+
+	events := collectEvents(t, ch, 2)
+	if events[0].PercentValue != 0.04 {
+		t.Errorf("expected exact 0.04 for 4%%, got %f", events[0].PercentValue)
+	}
+	if events[1].PercentValue != 0.02 {
+		t.Errorf("expected exact 0.02 for 2%%, got %f", events[1].PercentValue)
+	}
+}
+
+// 2%% steps must each produce an event - the noise reduction threshold would
+// swallow them on raw lines (0.02 < 0.025)
+func TestSliderLineParserPercentSmallStepsFire(t *testing.T) {
+	parser := newTestSliderLineParser(t)
+	ch := parser.subscribe()
+
+	go parser.handleLine("p4|4")
+	collectEvents(t, ch, 2)
+
+	go parser.handleLine("p6|4")
+
+	events := collectEvents(t, ch, 1)
+	if events[0].SliderID != 0 {
+		t.Errorf("expected event for slider 0, got slider %d", events[0].SliderID)
+	}
+	if events[0].PercentValue != 0.06 {
+		t.Errorf("expected PercentValue 0.06, got %f", events[0].PercentValue)
+	}
+}
+
+func TestSliderLineParserPercentRejectsOutOfRange(t *testing.T) {
+	parser := newTestSliderLineParser(t)
+	ch := parser.subscribe()
+
+	go parser.handleLine("p101|50")
+
+	select {
+	case event := <-ch:
+		t.Fatalf("expected no events, got %+v", event)
+	default:
+	}
+}
+
+func TestSliderLineParserPercentDedupesIdenticalLines(t *testing.T) {
+	parser := newTestSliderLineParser(t)
+	ch := parser.subscribe()
+
+	go parser.handleLine("p50|50")
+	collectEvents(t, ch, 2)
+
+	go parser.handleLine("p50|50")
+
+	select {
+	case event := <-ch:
+		t.Fatalf("expected no events from duplicate percent line, got %+v", event)
+	default:
+	}
+}
