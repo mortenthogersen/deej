@@ -54,6 +54,23 @@ h1 span{font-size:14px;color:#888;display:block;font-weight:400}
 </select>
 <button class="btn" onclick="fetch('/api/display/off',{method:'POST'})">Turn Off Display</button>
 </div>
+<div class="add-row" style="margin-bottom:6px">
+<label style="flex:1;font-size:13px;color:#888">WiFi SSID</label>
+<input id="wifiSsid" maxlength="32" style="flex:1;background:#0f3460;color:#eee;border:1px solid #333;border-radius:4px;padding:4px 8px;font-size:12px">
+</div>
+<div class="add-row" style="margin-bottom:6px">
+<label style="flex:1;font-size:13px;color:#888">WiFi password</label>
+<input id="wifiPass" type="password" maxlength="64" style="flex:1;background:#0f3460;color:#eee;border:1px solid #333;border-radius:4px;padding:4px 8px;font-size:12px">
+</div>
+<div class="add-row" style="margin-bottom:6px">
+<label style="flex:1;font-size:13px;color:#888">deej IP (auto = mDNS)</label>
+<input id="deejIp" maxlength="15" placeholder="auto" style="flex:1;background:#0f3460;color:#eee;border:1px solid #333;border-radius:4px;padding:4px 8px;font-size:12px">
+</div>
+<div class="add-row" style="margin-bottom:12px">
+<label style="flex:1;font-size:13px;color:#888">deej port</label>
+<input id="deejPort" maxlength="5" value="4729" style="flex:1;background:#0f3460;color:#eee;border:1px solid #333;border-radius:4px;padding:4px 8px;font-size:12px">
+<button class="btn" onclick="saveNet()">Save Network</button>
+</div>
 <div class="stats">Channels saved automatically</div>
 <script>
 var I={n:["Speaker","Gamepad","Headset","Globe","Music","Mic"]};
@@ -86,7 +103,11 @@ function moveDown(i){fetch('/api/reorder',{method:'POST',headers:{'Content-Type'
 function setIcon(i,v){fetch('/api/channels?index='+i,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({icon:parseInt(v)})}).then(function(){L()})}
 function setVol(i,v){fetch('/api/volume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:i,volume:parseInt(v)})})}
 function setSaver(){var m=document.getElementById('saverMode').value;fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({saver:parseInt(m)})})}
-function loadSettings(){fetch('/api/settings').then(function(r){return r.json()}).then(function(d){document.getElementById('saverMode').value=d.saver})}
+function saveNet(){var p=parseInt(document.getElementById('deejPort').value)||4729;
+fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({wifi_ssid:document.getElementById('wifiSsid').value,wifi_pass:document.getElementById('wifiPass').value,deej_ip:document.getElementById('deejIp').value,deej_port:p})})}
+function loadSettings(){fetch('/api/settings').then(function(r){return r.json()}).then(function(d){document.getElementById('saverMode').value=d.saver;
+document.getElementById('wifiSsid').value=d.wifi_ssid||'';document.getElementById('wifiPass').value=d.wifi_pass||'';
+document.getElementById('deejIp').value=d.deej_ip||'auto';document.getElementById('deejPort').value=d.deej_port||4729})}
 function status(){fetch('/api/status').then(function(r){return r.json()}).then(function(d){document.getElementById('deejstat').textContent=' | deej '+(d.deej?'connected':'offline')})}
 status();setInterval(status,3000);
 function refreshVols(){fetch('/api/channels').then(function(r){return r.json()}).then(function(d){

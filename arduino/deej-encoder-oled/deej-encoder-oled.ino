@@ -21,11 +21,22 @@
 U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
 
 // ── WiFi Configuration ────────────────────────────────────────────
-const char* WIFI_SSID = "Pingeling";
+const char* WIFI_SSID = "Pingeling-2.4";
 const char* WIFI_PASS = "ktYAf66382";
 const char* AP_SSID  = "deej-controller";
 const char* AP_PASS  = "deej1234";
 IPAddress apIP(192, 168, 4, 1);
+
+// runtime network settings, overridable via the web UI (persisted in /settings.txt).
+// the hardcoded values above act as defaults until the first save
+String wifiSsid = WIFI_SSID;
+String wifiPass = WIFI_PASS;
+String deejIp   = "auto";  // "auto" = discover deej via mDNS, otherwise a fixed IP
+int    deejPort = 4729;
+
+// set when the web UI changes network settings; the loop applies it without blocking
+bool wifiReconnectPending = false;
+unsigned long wifiReconnectStart = 0;
 
 // ── Channel Storage ───────────────────────────────────────────────
 #define MAX_CHANNELS  12
@@ -328,10 +339,10 @@ void saveChannels() {
 void setupWiFi() {
   WiFi.mode(WIFI_AP_STA);
 
-  bool trySTA = (strlen(WIFI_SSID) > 0 && strcmp(WIFI_SSID, "your_wifi_ssid") != 0);
+  bool trySTA = (wifiSsid.length() > 0 && wifiSsid != "your_wifi_ssid");
 
   if (trySTA) {
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
     unsigned long start = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
       delay(500);
@@ -568,28 +579,122 @@ void handleSetVolume() {
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
+void saveSettings() {
+  File f = SPIFFS.open("/settings.txt", "w");
+  if (!f) return;
+  f.println("saver=" + String(saverMode));
+  f.println("wifi_ssid=" + wifiSsid);
+  f.println("wifi_pass=" + wifiPass);
+  f.println("deej_ip=" + deejIp);
+  f.println("deej_port=" + String(deejPort));
+  f.close();
+  yield();
+}
+
 void handleSettings() {
   if (!server.hasArg("plain")) { server.send(400); return; }
   String body = server.arg("plain");
+
+  bool credsChanged = false;
+  bool deejAddressChanged = false;
+
   if (body.indexOf("\"saver\"") >= 0) {
     saverMode = constrain(jsonInt(body, "saver"), 0, 1);
-    File f = SPIFFS.open("/settings.txt", "w");
-    if (f) { f.print(saverMode); f.close(); }
   }
+
+  if (body.indexOf("\"wifi_ssid\"") >= 0) {
+    String ssid = jsonString(body, "wifi_ssid");
+    ssid.trim();
+    if (ssid.length() > 0 && ssid != wifiSsid) {
+      wifiSsid = ssid;
+      credsChanged = true;
+    }
+  }
+
+  if (body.indexOf("\"wifi_pass\"") >= 0) {
+    String pass = jsonString(body, "wifi_pass");
+    if (pass != wifiPass) {
+      wifiPass = pass;
+      credsChanged = true;
+    }
+  }
+
+  if (body.indexOf("\"deej_ip\"") >= 0) {
+    String ip = jsonString(body, "deej_ip");
+    ip.trim();
+    if (ip != deejIp) {
+      deejIp = ip;
+      deejAddressChanged = true;
+    }
+  }
+
+  if (body.indexOf("\"deej_port\"") >= 0) {
+    int p = jsonInt(body, "deej_port");
+    if (p > 0 && p < 65536 && p != deejPort) {
+      deejPort = p;
+      deejAddressChanged = true;
+    }
+  }
+
+  saveSettings();
+
+  // apply network changes: re-discover deej immediately, and reconnect wifi if
+  // credentials changed (done in loop() so the response can flush first)
+  if (credsChanged || deejAddressChanged) {
+    deejDiscoveryDone = false;
+    lastDiscoveryAttempt = millis() - 5000;
+  }
+
+  if (credsChanged) {
+    wifiReconnectPending = true;
+    wifiReconnectStart = 0;
+  }
+
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
 void loadSettings() {
   File f = SPIFFS.open("/settings.txt", "r");
-  if (f) {
+  if (!f) return;
+
+  while (f.available()) {
     String line = f.readStringUntil('\n');
-    f.close();
-    if (line.length() > 0) saverMode = constrain(line.toInt(), 0, 1);
+    line.trim();
+    if (line.length() == 0) continue;
+
+    int eq = line.indexOf('=');
+    if (eq < 0) {
+      // legacy format: a bare number was the saver mode
+      saverMode = constrain(line.toInt(), 0, 1);
+      continue;
+    }
+
+    String key = line.substring(0, eq); key.trim();
+    String val = line.substring(eq + 1); val.trim();
+
+    if (key == "saver") {
+      saverMode = constrain(val.toInt(), 0, 1);
+    } else if (key == "wifi_ssid") {
+      if (val.length() > 0) wifiSsid = val;
+    } else if (key == "wifi_pass") {
+      wifiPass = val;
+    } else if (key == "deej_ip") {
+      deejIp = val;
+    } else if (key == "deej_port") {
+      int p = val.toInt();
+      if (p > 0 && p < 65536) deejPort = p;
+    }
   }
+  f.close();
 }
 
 void handleGetSettings() {
-  server.send(200, "application/json", "{\"saver\":" + String(saverMode) + "}");
+  server.send(200, "application/json",
+    String("{\"saver\":") + saverMode +
+    ",\"wifi_ssid\":\"" + wifiSsid +
+    "\",\"wifi_pass\":\"" + wifiPass +
+    "\",\"deej_ip\":\"" + deejIp +
+    "\",\"deej_port\":" + deejPort + "}");
 }
 
 void handleDisplayOff() {
@@ -881,6 +986,19 @@ void readButton() {
 
 bool discoverDeej() {
   if (!wifiConnected) return false;
+
+  // manual deej address configured in the web UI? skip mDNS - some routers
+  // don't bridge multicast between WiFi clients and wired devices
+  if (deejIp.length() > 0 && deejIp != "auto") {
+    IPAddress ip;
+    if (!ip.fromString(deejIp)) return false;
+    webSocket.begin(ip, deejPort, "/");
+    webSocket.onEvent(webSocketEvent);
+    webSocket.setReconnectInterval(3000);
+    deejDiscoveryDone = true;
+    return true;
+  }
+
   int n = MDNS.queryService("deej", "tcp", 2500);
   if (n <= 0) return false;
   IPAddress ip = MDNS.answerIP(0);
@@ -1062,6 +1180,37 @@ void loop() {
   }
 
   server.handleClient();
+
+  // apply wifi credential changes from the web UI, without blocking the loop
+  if (wifiReconnectPending) {
+    if (wifiReconnectStart == 0) {
+      wifiReconnectStart = millis();
+      WiFi.disconnect();
+      WiFi.mode(WIFI_AP_STA);
+      WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+      Serial.println("WiFi: reconnecting to " + wifiSsid);
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiConnected = true;
+      wifiReconnectPending = false;
+      wifiReconnectStart = 0;
+      MDNS.begin("deej-esp");
+      Serial.print("WiFi: STA ");
+      Serial.println(WiFi.localIP());
+    } else if (millis() - wifiReconnectStart > 15000) {
+      // give up and fall back to AP mode
+      wifiConnected = false;
+      wifiReconnectPending = false;
+      wifiReconnectStart = 0;
+      if (!(WiFi.getMode() & WIFI_AP)) {
+        WiFi.softAPConfig(apIP, apIP, IPAddress(255, 255, 255, 0));
+        WiFi.softAP(AP_SSID, AP_PASS);
+        Serial.println("WiFi: AP " + String(AP_SSID));
+      }
+    }
+  }
+
   yield();
 }
 
