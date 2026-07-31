@@ -39,7 +39,7 @@ h1 span{font-size:14px;color:#888;display:block;font-weight:400}
 </style>
 </head>
 <body>
-<h1>deej Controller<span id="ip"></span></h1>
+<h1>deej Controller<span id="ip"></span><span id="deejstat"></span></h1>
 <div id="channels"></div>
 <div class="add-row">
 <input id="newName" placeholder="Channel name" maxlength="24">
@@ -87,6 +87,8 @@ function setIcon(i,v){fetch('/api/channels?index='+i,{method:'PUT',headers:{'Con
 function setVol(i,v){fetch('/api/volume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:i,volume:parseInt(v)})})}
 function setSaver(){var m=document.getElementById('saverMode').value;fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({saver:parseInt(m)})})}
 function loadSettings(){fetch('/api/settings').then(function(r){return r.json()}).then(function(d){document.getElementById('saverMode').value=d.saver})}
+function status(){fetch('/api/status').then(function(r){return r.json()}).then(function(d){document.getElementById('deejstat').textContent=' | deej '+(d.deej?'connected':'offline')})}
+status();setInterval(status,3000);
 function refreshVols(){fetch('/api/channels').then(function(r){return r.json()}).then(function(d){
 var rows=document.querySelectorAll('.row');d.forEach(function(c,i){if(rows[i]){
 var sl=rows[i].querySelector('.slider');var vl=rows[i].querySelector('.vol');

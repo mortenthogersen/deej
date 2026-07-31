@@ -27,6 +27,9 @@ type CanonicalConfig struct {
 
 	NoiseReductionLevel string
 
+	InputMode    string
+	WebsocketPort int
+
 	logger             *zap.SugaredLogger
 	notifier           Notifier
 	stopWatcherChannel chan bool
@@ -53,9 +56,13 @@ const (
 	configKeyCOMPort             = "com_port"
 	configKeyBaudRate            = "baud_rate"
 	configKeyNoiseReductionLevel = "noise_reduction"
+	configKeyInputMode           = "input_mode"
+	configKeyWebsocketPort       = "websocket_port"
 
-	defaultCOMPort  = "COM4"
-	defaultBaudRate = 9600
+	defaultCOMPort       = "COM4"
+	defaultBaudRate      = 9600
+	defaultInputMode     = "websocket"
+	defaultWebsocketPort = 4729
 )
 
 // has to be defined as a non-constant because we're using path.Join
@@ -89,6 +96,8 @@ func NewConfig(logger *zap.SugaredLogger, notifier Notifier) (*CanonicalConfig, 
 	userConfig.SetDefault(configKeyInvertSliders, false)
 	userConfig.SetDefault(configKeyCOMPort, defaultCOMPort)
 	userConfig.SetDefault(configKeyBaudRate, defaultBaudRate)
+	userConfig.SetDefault(configKeyInputMode, defaultInputMode)
+	userConfig.SetDefault(configKeyWebsocketPort, defaultWebsocketPort)
 
 	internalConfig := viper.New()
 	internalConfig.SetConfigName(internalConfigName)
@@ -238,6 +247,26 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 
 	cc.InvertSliders = cc.userConfig.GetBool(configKeyInvertSliders)
 	cc.NoiseReductionLevel = cc.userConfig.GetString(configKeyNoiseReductionLevel)
+
+	cc.InputMode = cc.userConfig.GetString(configKeyInputMode)
+	if cc.InputMode != "websocket" && cc.InputMode != "serial" && cc.InputMode != "both" {
+		cc.logger.Warnw("Invalid input mode specified, using default value",
+			"key", configKeyInputMode,
+			"invalidValue", cc.InputMode,
+			"defaultValue", defaultInputMode)
+
+		cc.InputMode = defaultInputMode
+	}
+
+	cc.WebsocketPort = cc.userConfig.GetInt(configKeyWebsocketPort)
+	if cc.WebsocketPort <= 0 {
+		cc.logger.Warnw("Invalid websocket port specified, using default value",
+			"key", configKeyWebsocketPort,
+			"invalidValue", cc.WebsocketPort,
+			"defaultValue", defaultWebsocketPort)
+
+		cc.WebsocketPort = defaultWebsocketPort
+	}
 
 	cc.logger.Debug("Populated config fields from vipers")
 

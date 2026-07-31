@@ -1,7 +1,12 @@
-﻿#include <U8g2lib.h>
+// deej-encoder-oled: WiFi volume controller for deej
+// requires the arduinoWebSockets library (Links2004) from Library Manager
+
+#include <U8g2lib.h>
 #include <Wire.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
+#include <WebSocketsClient.h>
 #include <FS.h>
 #include <time.h>
 #include "icons.h"
@@ -255,6 +260,12 @@ const unsigned long CLOCK_TIMEOUT_MS = 10000;
 // ── Web Server ────────────────────────────────────────────────────
 ESP8266WebServer server(80);
 bool wifiConnected = false;
+
+// ── deej websocket link ───────────────────────────────────────────
+WebSocketsClient webSocket;
+bool deejConnected = false;
+bool deejDiscoveryDone = false;
+unsigned long lastDiscoveryAttempt = 0;
 
 // ── Timing ────────────────────────────────────────────────────────
 unsigned long lastSerialSend = 0;
@@ -603,8 +614,13 @@ void handleDisplayToggle() {
   server.send(200, "application/json", ("{\"display\":" + String(displayOff ? "off" : "on") + "}"));
 }
 
+void handleStatus() {
+  server.send(200, "application/json", String("{\"deej\":") + (deejConnected ? "true" : "false") + "}");
+}
+
 void setupServer() {
   server.on("/", handleRoot);
+  server.on("/api/status", HTTP_GET, handleStatus);
   server.on("/api/channels", HTTP_GET, handleGetChannels);
   server.on("/api/channels", HTTP_POST, handleAddChannel);
   server.on("/api/channels", HTTP_DELETE, handleDeleteChannel);
@@ -624,8 +640,16 @@ void setupServer() {
 //  Display Drawing
 // ═══════════════════════════════════════════════════════════════════
 
+void drawDeejStatus(int x) {
+  if (deejConnected) u8g2.drawDisc(x, 4, 3);
+  else               u8g2.drawCircle(x, 4, 3);
+}
+
 void drawNavigate() {
   u8g2.clearBuffer();
+
+  // deej link status dot, top-left
+  drawDeejStatus(4);
 
   // tiny clock top-right
   time_t now = time(nullptr);
@@ -685,6 +709,9 @@ void drawAdjust() {
   int tw = u8g2.getStrWidth(volStr);
   u8g2.setCursor((128 - tw) / 2, by + bh + 12);
   u8g2.print(volStr);
+
+  // deej link status dot, top-right
+  drawDeejStatus(124);
   yield();
   u8g2.sendBuffer();
 }
@@ -837,7 +864,34 @@ void readButton() {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Serial Output (deej format)
+//  deej link (WebSocket over WiFi, discovered via mDNS)
+// ═══════════════════════════════════════════════════════════════════
+
+bool discoverDeej() {
+  if (!wifiConnected) return false;
+  int n = MDNS.queryService("deej", "tcp", 2500);
+  if (n <= 0) return false;
+  IPAddress ip = MDNS.answerIP(0);
+  uint16_t port = MDNS.answerPort(0);
+  if ((uint32_t)ip == 0) return false;
+  webSocket.begin(ip, port, "/");
+  webSocket.onEvent(webSocketEvent);
+  webSocket.setReconnectInterval(3000);
+  deejDiscoveryDone = true;
+  return true;
+}
+
+void webSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED:    deejConnected = true;  break;
+    case WStype_DISCONNECTED:
+    case WStype_ERROR:        deejConnected = false; break;
+    default: break;
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  Slider Output (deej format)
 // ═══════════════════════════════════════════════════════════════════
 
 void sendSliderValues() {
@@ -850,7 +904,7 @@ void sendSliderValues() {
       line += "|";
     }
   }
-  Serial.println(line);
+  if (deejConnected) webSocket.sendTXT(line);
   yield();
 }
 
@@ -891,6 +945,11 @@ void setup() {
   yield();
   syncTime();
   setupServer();
+
+  // deej discovery over mDNS
+  if (wifiConnected) MDNS.begin("deej-esp");
+  lastDiscoveryAttempt = millis() - 5000;  // trigger first discovery right away
+  discoverDeej();
 
   // initial display
   lastActivity = millis();
@@ -963,11 +1022,21 @@ void loop() {
     }
   }
 
-  // send serial data every 50ms
+  // send slider values every 50ms
   unsigned long now = millis();
   if (now - lastSerialSend >= 50) {
     sendSliderValues();
     lastSerialSend = now;
+  }
+
+  // keep the deej websocket alive, retrying discovery until deej is found
+  if (wifiConnected) {
+    if (!deejDiscoveryDone && millis() - lastDiscoveryAttempt >= 5000) {
+      lastDiscoveryAttempt = millis();
+      discoverDeej();
+    }
+    if (deejDiscoveryDone) webSocket.loop();
+    MDNS.update();
   }
 
   server.handleClient();

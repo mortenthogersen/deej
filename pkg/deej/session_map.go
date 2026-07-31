@@ -137,16 +137,16 @@ func (m *sessionMap) setupOnConfigReload() {
 }
 
 func (m *sessionMap) setupOnSliderMove() {
-	sliderEventsChannel := m.deej.serial.SubscribeToSliderMoveEvents()
+	// subscribe to every active input source - one goroutine per source
+	for _, source := range m.deej.activeInputSources() {
+		sliderEventsChannel := source.SubscribeToSliderMoveEvents()
 
-	go func() {
-		for {
-			select {
-			case event := <-sliderEventsChannel:
+		go func() {
+			for event := range sliderEventsChannel {
 				m.handleSliderMoveEvent(event)
 			}
-		}
-	}()
+		}()
+	}
 }
 
 // performance: explain why force == true at every such use to avoid unintended forced refresh spams

@@ -20,15 +20,18 @@ const (
 
 // Deej is the main entity managing access to all sub-components
 type Deej struct {
-	logger   *zap.SugaredLogger
-	notifier Notifier
-	config   *CanonicalConfig
-	serial   *SerialIO
-	sessions *sessionMap
+	logger    *zap.SugaredLogger
+	notifier  Notifier
+	config    *CanonicalConfig
+	serial    *SerialIO
+	websocket *WebsocketIO
+	sessions  *sessionMap
 
 	stopChannel chan bool
 	version     string
 	verbose     bool
+
+	inputModeAtStart string
 }
 
 // NewDeej creates a Deej instance
@@ -62,6 +65,14 @@ func NewDeej(logger *zap.SugaredLogger, verbose bool) (*Deej, error) {
 	}
 
 	d.serial = serial
+
+	websocket, err := NewWebsocketIO(d, logger)
+	if err != nil {
+		logger.Errorw("Failed to create WebsocketIO", "error", err)
+		return nil, fmt.Errorf("create new WebsocketIO: %w", err)
+	}
+
+	d.websocket = websocket
 
 	sessionFinder, err := newSessionFinder(logger)
 	if err != nil {
@@ -141,30 +152,29 @@ func (d *Deej) run() {
 	// watch the config file for changes
 	go d.config.WatchConfigFileChanges()
 
-	// connect to the arduino for the first time
+	// remember the input mode we started with, so we can detect live switches
+	d.inputModeAtStart = d.config.InputMode
+
+	d.startInputSources()
+
+	// live-switch input sources when the config's input_mode changes
 	go func() {
-		if err := d.serial.Start(); err != nil {
-			d.logger.Warnw("Failed to start first-time serial connection", "error", err)
+		configReloadedChannel := d.config.SubscribeToChanges()
 
-			// If the port is busy, that's because something else is connected - notify and quit
-			if errors.Is(err, os.ErrPermission) {
-				d.logger.Warnw("Serial port seems busy, notifying user and closing",
-					"comPort", d.config.ConnectionInfo.COMPort)
+		for {
+			select {
+			case <-configReloadedChannel:
+				if d.config.InputMode != d.inputModeAtStart {
+					d.logger.Infow("Detected input mode change, restarting input sources",
+						"from", d.inputModeAtStart, "to", d.config.InputMode)
 
-				d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", d.config.ConnectionInfo.COMPort),
-					"This serial port is busy, make sure to close any serial monitor or other deej instance.")
+					d.serial.Stop()
+					d.websocket.Stop()
 
-				d.signalStop()
+					d.startInputSources()
 
-				// also notify if the COM port they gave isn't found, maybe their config is wrong
-			} else if errors.Is(err, os.ErrNotExist) {
-				d.logger.Warnw("Provided COM port seems wrong, notifying user and closing",
-					"comPort", d.config.ConnectionInfo.COMPort)
-
-				d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", d.config.ConnectionInfo.COMPort),
-					"This serial port doesn't exist, check your configuration and make sure it's set correctly.")
-
-				d.signalStop()
+					d.inputModeAtStart = d.config.InputMode
+				}
 			}
 		}
 	}()
@@ -182,6 +192,64 @@ func (d *Deej) run() {
 	}
 }
 
+// activeInputSources returns the input sources active under the current input_mode
+func (d *Deej) activeInputSources() []sliderEventSource {
+	switch d.config.InputMode {
+	case "serial":
+		return []sliderEventSource{d.serial}
+	case "websocket":
+		return []sliderEventSource{d.websocket}
+	case "both":
+		return []sliderEventSource{d.serial, d.websocket}
+	default:
+		return []sliderEventSource{d.websocket}
+	}
+}
+
+// startInputSources starts whichever input sources are active under the current input_mode
+func (d *Deej) startInputSources() {
+	mode := d.config.InputMode
+
+	if mode == "serial" || mode == "both" {
+		// connect to the arduino for the first time
+		go func() {
+			if err := d.serial.Start(); err != nil {
+				d.logger.Warnw("Failed to start serial connection", "error", err)
+
+				// If the port is busy, that's because something else is connected - notify and quit
+				if errors.Is(err, os.ErrPermission) {
+					d.logger.Warnw("Serial port seems busy, notifying user and closing",
+						"comPort", d.config.ConnectionInfo.COMPort)
+
+					d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", d.config.ConnectionInfo.COMPort),
+						"This serial port is busy, make sure to close any serial monitor or other deej instance.")
+
+					d.signalStop()
+
+					// also notify if the COM port they gave isn't found, maybe their config is wrong
+				} else if errors.Is(err, os.ErrNotExist) {
+					d.logger.Warnw("Provided COM port seems wrong, notifying user and closing",
+						"comPort", d.config.ConnectionInfo.COMPort)
+
+					d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", d.config.ConnectionInfo.COMPort),
+						"This serial port doesn't exist, check your configuration and make sure it's set correctly.")
+
+					d.signalStop()
+				}
+			}
+		}()
+	}
+
+	if mode == "websocket" || mode == "both" {
+		// serve the websocket endpoint for the first time
+		go func() {
+			if err := d.websocket.Start(); err != nil {
+				d.logger.Warnw("Failed to start websocket server", "error", err)
+			}
+		}()
+	}
+}
+
 func (d *Deej) signalStop() {
 	d.logger.Debug("Signalling stop channel")
 	d.stopChannel <- true
@@ -192,6 +260,7 @@ func (d *Deej) stop() error {
 
 	d.config.StopWatchingConfigFile()
 	d.serial.Stop()
+	d.websocket.Stop()
 
 	// release the session map
 	if err := d.sessions.release(); err != nil {
