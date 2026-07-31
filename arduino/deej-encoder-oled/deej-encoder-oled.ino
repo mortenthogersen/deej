@@ -249,6 +249,7 @@ void runSaverAnimation() {
 
 // ── Encoder State ─────────────────────────────────────────────────
 volatile int  encoderPos     = 0;
+volatile unsigned long lastEncTime = 0;
 int           lastEncoderPos = 0;
 bool          buttonPressed  = false;
 unsigned long lastButtonTime = 0;
@@ -767,25 +768,23 @@ void drawDisplay() {
 //  Encoder & Button
 // ═══════════════════════════════════════════════════════════════════
 
-void readEncoder() {
-  static int lastA = HIGH;
-  static unsigned long lastEncTime = 0;
+// encoder interrupt: counts clicks in hardware so no clicks are lost while the
+// loop is busy (OLED redraws take ~20ms, and web/websocket handling can stall
+// the loop much longer). polling in loop() would miss edges during those stalls
+ICACHE_RAM_ATTR void encoderISR() {
+  unsigned long now = millis();
+  if (now - lastEncTime < 5) return;
+  lastEncTime = now;
 
-  int a = digitalRead(ENCODER_A);
-
-  if (a != lastA && a == LOW) {
-    unsigned long now = millis();
-    if (now - lastEncTime < 5) { lastA = a; return; }
-    lastEncTime = now;
-
-    if (digitalRead(ENCODER_B) == LOW) {
-      encoderPos--;
-    } else {
-      encoderPos++;
-    }
+  // ENCODER_B = D6 = GPIO12 - read the GPIO register directly (ISR-safe)
+  if (GPIO_REG_READ(GPIO_IN_ADDRESS) & (1 << 12)) {
+    encoderPos++;
+  } else {
+    encoderPos--;
   }
-  lastA = a;
+}
 
+void readEncoder() {
   if (encoderPos != lastEncoderPos) {
     int delta = encoderPos - lastEncoderPos;
     lastEncoderPos = encoderPos;
@@ -917,8 +916,10 @@ void setup() {
   Serial.begin(9600);
   delay(500);  // power stabilization
 
-  // init I2C for OLED
+  // init I2C for OLED - 400kHz is the SH1106 spec maximum and gives 4x faster
+  // redraws than the 100kHz Wire default (full 8-page buffer send: ~80ms -> ~20ms)
   Wire.begin(D2, D1);
+  Wire.setClock(400000);
 
   // init display
   u8g2.begin();
@@ -929,6 +930,9 @@ void setup() {
   pinMode(ENCODER_A, INPUT_PULLUP);
   pinMode(ENCODER_B, INPUT_PULLUP);
   pinMode(ENCODER_PUSH, INPUT_PULLUP);
+
+  // count encoder clicks from an interrupt - never loses a click to redraws
+  attachInterrupt(digitalPinToInterrupt(ENCODER_A), encoderISR, FALLING);
 
   // init SPIFFS and load channels
   if (!SPIFFS.begin()) {
