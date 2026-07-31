@@ -85,6 +85,14 @@ func (m *sessionMap) initialize() error {
 	return nil
 }
 
+// retryGetSessions re-attempts session acquisition after a failed initialization.
+// nothing is added to the map when acquisition fails, so the map is still empty
+// and this needs no clearing. subscriptions (setupOnConfigReload/setupOnSliderMove)
+// must not be re-run here - they would duplicate listeners
+func (m *sessionMap) retryGetSessions() error {
+	return m.getAndAddSessions()
+}
+
 func (m *sessionMap) release() error {
 	if err := m.sessionFinder.Release(); err != nil {
 		m.logger.Warnw("Failed to release session finder during session map release", "error", err)

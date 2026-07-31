@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -103,10 +104,28 @@ func (d *Deej) Initialize() error {
 		return fmt.Errorf("load config during init: %w", err)
 	}
 
-	// initialize the session map
+	// initialize the session map. the windows audio graph is transient (wireless
+	// headsets, endpoint churn) and can intermittently fail session activation,
+	// so retry acquisition briefly before giving up
 	if err := d.sessions.initialize(); err != nil {
-		d.logger.Errorw("Failed to initialize session map", "error", err)
-		return fmt.Errorf("init session map: %w", err)
+		var retryErr error
+
+		for attempt := 1; attempt <= 3; attempt++ {
+			<-time.After(time.Duration(attempt) * 500 * time.Millisecond)
+
+			d.logger.Debugw("Retrying session map initialization", "attempt", attempt)
+
+			if retryErr = d.sessions.retryGetSessions(); retryErr == nil {
+				break
+			}
+		}
+
+		if retryErr != nil {
+			d.logger.Errorw("Failed to initialize session map", "error", retryErr, "initialError", err)
+			return fmt.Errorf("init session map: %w", retryErr)
+		}
+
+		d.logger.Warn("Session map initialized after transient failure")
 	}
 
 	// decide whether to run with/without tray
